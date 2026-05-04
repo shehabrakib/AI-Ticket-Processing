@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/connection.ts';
 import { tickets } from '../db/schema.ts';
 
@@ -26,16 +26,17 @@ export async function listTickets(
 ): Promise<{ data: Ticket[]; total: number }> {
   const offset = (page - 1) * limit;
 
-  const query = db
-    .select()
-    .from(tickets)
-    .where(eq(tickets.archived, false))
-    .limit(limit)
-    .offset(offset);
+  const conditions = status
+    ? and(eq(tickets.archived, false), eq(tickets.status, status))
+    : eq(tickets.archived, false);
 
-  const data = status
-    ? await db.select().from(tickets).where(eq(tickets.status, status)).limit(limit).offset(offset)
-    : await query;
+  const [data, countResult] = await Promise.all([
+    db.select().from(tickets).where(conditions).limit(limit).offset(offset),
+    db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(tickets)
+      .where(conditions),
+  ]);
 
-  return { data, total: data.length };
+  return { data, total: countResult[0]?.count ?? 0 };
 }
