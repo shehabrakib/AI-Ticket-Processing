@@ -1,7 +1,25 @@
-import { insertTicket, findTicketById, listTickets } from '../repositories/ticketRepository.ts';
+import {
+  insertTicket,
+  findTicketById,
+  listTickets,
+  updateTicketStatus,
+} from '../repositories/ticketRepository.ts';
 import { sendToPhase1Queue } from './queueService.ts';
-import { createTicketSchema, type CreateTicketInput } from '../validators/ticketValidator.ts';
+import { type CreateTicketInput } from '../validators/ticketValidator.ts';
 import { logger } from '../utils/logger.ts';
+
+async function safeUpdateStatus(id: string, status: string): Promise<void> {
+  try {
+    await updateTicketStatus(id, status);
+  } catch (err) {
+    logger.error({
+      event: 'status_update_failed',
+      ticket_id: id,
+      target_status: status,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
 
 export async function createTicket(input: CreateTicketInput) {
   const id = crypto.randomUUID();
@@ -15,14 +33,27 @@ export async function createTicket(input: CreateTicketInput) {
     status: 'pending',
   });
 
-  await sendToPhase1Queue(id);
-
-  logger.info({ event: 'ticket_submitted', ticket_id: id });
+  let status: 'pending' | 'enqueue_failed' = 'pending';
+  try {
+    await sendToPhase1Queue(id);
+    logger.info({ event: 'ticket_submitted', ticket_id: id });
+  } catch (err) {
+    status = 'enqueue_failed';
+    logger.warn({
+      event: 'enqueue_failed',
+      ticket_id: id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    await safeUpdateStatus(id, 'enqueue_failed');
+  }
 
   return {
     ticket_id: id,
-    status: 'pending',
-    message: 'Ticket received and queued for processing',
+    status,
+    message:
+      status === 'pending'
+        ? 'Ticket received and queued for processing'
+        : 'Ticket received; queueing failed and will be retried automatically',
   };
 }
 
@@ -33,5 +64,3 @@ export async function getTicketById(id: string) {
 export async function getTicketList(status?: string, page?: number, limit?: number) {
   return listTickets(status, page, limit);
 }
-
-export { createTicketSchema };
