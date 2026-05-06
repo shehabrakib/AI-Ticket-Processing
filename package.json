@@ -11,6 +11,8 @@
     "sweeper:dev": "node --env-file .env --watch src/workers/sweeperWorker.ts",
     "phase1": "node --env-file .env src/workers/phase1Worker.ts",
     "phase1:dev": "node --env-file .env --watch src/workers/phase1Worker.ts",
+    "phase2": "node --env-file .env src/workers/phase2Worker.ts",
+    "phase2:dev": "node --env-file .env --watch src/workers/phase2Worker.ts",
     "db:push": "drizzle-kit push",
     "test": "vitest",
     "lint": "eslint src/",

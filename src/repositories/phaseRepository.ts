@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../db/connection.ts';
 import { ticketPhases } from '../db/schema.ts';
 
@@ -15,4 +15,41 @@ export async function updatePhase(
   data: Partial<Omit<NewPhase, 'id' | 'ticket_id' | 'phase'>>,
 ): Promise<void> {
   await db.update(ticketPhases).set(data).where(eq(ticketPhases.id, id));
+}
+
+export async function findCompletedPhase(
+  ticketId: string,
+  phase: string,
+): Promise<Phase | undefined> {
+  const [row] = await db
+    .select()
+    .from(ticketPhases)
+    .where(
+      and(
+        eq(ticketPhases.ticket_id, ticketId),
+        eq(ticketPhases.phase, phase),
+        eq(ticketPhases.status, 'completed'),
+      ),
+    )
+    .limit(1);
+  return row;
+}
+
+export async function findLatestCompletedPhase(
+  ticketId: string,
+  phase: string,
+): Promise<Phase | undefined> {
+  const [row] = await db
+    .select()
+    .from(ticketPhases)
+    .where(
+      and(
+        eq(ticketPhases.ticket_id, ticketId),
+        eq(ticketPhases.phase, phase),
+        eq(ticketPhases.status, 'completed'),
+      ),
+    )
+    .orderBy(desc(ticketPhases.completed_at))
+    .limit(1);
+  return row;
 }
