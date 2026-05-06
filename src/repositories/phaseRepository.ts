@@ -35,6 +35,14 @@ export async function findCompletedPhase(
   return row;
 }
 
+export async function findCompletedPhasesForTicket(ticketId: string): Promise<Phase[]> {
+  return db
+    .select()
+    .from(ticketPhases)
+    .where(and(eq(ticketPhases.ticket_id, ticketId), eq(ticketPhases.status, 'completed')))
+    .orderBy(desc(ticketPhases.completed_at));
+}
+
 export async function findLatestCompletedPhase(
   ticketId: string,
   phase: string,

@@ -4,6 +4,7 @@ import {
   listTickets,
   updateTicketStatus,
 } from '../repositories/ticketRepository.ts';
+import { findCompletedPhasesForTicket } from '../repositories/phaseRepository.ts';
 import { sendToPhase1Queue } from './queueService.ts';
 import { type CreateTicketInput } from '../validators/ticketValidator.ts';
 import { logger } from '../utils/logger.ts';
@@ -58,7 +59,24 @@ export async function createTicket(input: CreateTicketInput) {
 }
 
 export async function getTicketById(id: string) {
-  return findTicketById(id);
+  const ticket = await findTicketById(id);
+  if (!ticket) return undefined;
+
+  const phases = await findCompletedPhasesForTicket(id);
+  const phasesByName: Record<string, unknown> = {};
+  for (const p of phases) {
+    if (!(p.phase in phasesByName)) {
+      phasesByName[p.phase] = p.output;
+    }
+  }
+
+  return {
+    ...ticket,
+    phases: {
+      triage: phasesByName.triage ?? null,
+      resolution: phasesByName.resolution ?? null,
+    },
+  };
 }
 
 export async function getTicketList(status?: string, page?: number, limit?: number) {
