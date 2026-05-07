@@ -73,11 +73,12 @@ const sampleTicket = {
   updated_at: new Date(),
 };
 
-function makeMessage(body: unknown, receiptHandle = 'rh-1'): Message {
+function makeMessage(body: unknown, receiveCount = 1, receiptHandle = 'rh-1'): Message {
   return {
     MessageId: 'm-1',
     ReceiptHandle: receiptHandle,
     Body: typeof body === 'string' ? body : JSON.stringify(body),
+    Attributes: { ApproximateReceiveCount: String(receiveCount) },
   };
 }
 
@@ -140,12 +141,44 @@ describe('processMessage', () => {
 
     expect(phaseRepo.updatePhase).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ status: 'failed', error_message: 'Claude 429' }),
+      expect.objectContaining({
+        status: 'failed',
+        error_type: 'ai_failure',
+        error_message: 'Claude 429',
+      }),
     );
     expect(queueService.sendToPhase2Queue).not.toHaveBeenCalled();
 
     const sqsCalls = vi.mocked(sqs.sqsClient.send).mock.calls;
     const deleteCalls = sqsCalls.filter(([cmd]) => cmd instanceof DeleteMessageCommand);
     expect(deleteCalls).toHaveLength(0);
+  });
+
+  it('does NOT mark the ticket failed on attempts before the cap', async () => {
+    vi.mocked(ticketRepo.findTicketById).mockResolvedValueOnce(sampleTicket);
+    vi.mocked(aiService.triageTicket).mockRejectedValueOnce(new Error('Groq down'));
+
+    await expect(
+      processMessage(makeMessage({ ticket_id: 'abc-123' }, 2)),
+    ).rejects.toThrow('Groq down');
+
+    const failedCalls = vi
+      .mocked(ticketRepo.updateTicketStatus)
+      .mock.calls.filter(([, status]) => status === 'failed');
+    expect(failedCalls).toHaveLength(0);
+  });
+
+  it('marks the ticket failed when AI fails on the final attempt (receiveCount=3)', async () => {
+    vi.mocked(ticketRepo.findTicketById).mockResolvedValueOnce(sampleTicket);
+    vi.mocked(aiService.triageTicket).mockRejectedValueOnce(new Error('Groq down'));
+
+    await expect(
+      processMessage(makeMessage({ ticket_id: 'abc-123' }, 3)),
+    ).rejects.toThrow('Groq down');
+
+    expect(ticketRepo.updateTicketStatus).toHaveBeenCalledWith('abc-123', 'failed');
+    expect(phaseRepo.insertPhase).toHaveBeenCalledWith(
+      expect.objectContaining({ attempt_count: 3 }),
+    );
   });
 });

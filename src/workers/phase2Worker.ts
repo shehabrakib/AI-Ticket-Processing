@@ -12,6 +12,8 @@ import { draftResolution } from '../services/aiService.ts';
 import { triageOutputSchema } from '../validators/triageValidator.ts';
 import { logger } from '../utils/logger.ts';
 
+const MAX_RECEIVES = 3;
+
 let running = true;
 
 function sleep(ms: number): Promise<void> {
@@ -24,6 +26,7 @@ async function receiveOne(): Promise<Message | null> {
       QueueUrl: PHASE2_QUEUE_URL,
       MaxNumberOfMessages: 1,
       WaitTimeSeconds: 20,
+      MessageSystemAttributeNames: ['ApproximateReceiveCount'],
     }),
   );
   return result.Messages?.[0] ?? null;
@@ -57,6 +60,32 @@ function parseTicketId(body: string | undefined): string | null {
   }
 }
 
+function readReceiveCount(message: Message): number {
+  const raw = message.Attributes?.ApproximateReceiveCount;
+  const n = raw ? Number(raw) : 1;
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
+async function recordPermanentSkip(
+  ticketId: string,
+  receiveCount: number,
+  reason: string,
+): Promise<void> {
+  const now = new Date();
+  await insertPhase({
+    id: crypto.randomUUID(),
+    ticket_id: ticketId,
+    phase: 'resolution',
+    status: 'failed',
+    attempt_count: receiveCount,
+    error_type: 'missing_dependency',
+    error_message: reason,
+    started_at: now,
+    completed_at: now,
+  });
+  await updateTicketStatus(ticketId, 'failed');
+}
+
 export async function processMessage(message: Message): Promise<void> {
   const ticketId = parseTicketId(message.Body);
   if (!ticketId) {
@@ -64,6 +93,9 @@ export async function processMessage(message: Message): Promise<void> {
     if (message.ReceiptHandle) await deleteMessage(message.ReceiptHandle);
     return;
   }
+
+  const receiveCount = readReceiveCount(message);
+  const isLastAttempt = receiveCount >= MAX_RECEIVES;
 
   const existing = await findCompletedPhase(ticketId, 'resolution');
   if (existing) {
@@ -81,7 +113,8 @@ export async function processMessage(message: Message): Promise<void> {
 
   const triagePhase = await findLatestCompletedPhase(ticketId, 'triage');
   if (!triagePhase) {
-    logger.warn({ event: 'phase2_triage_not_found', ticket_id: ticketId });
+    logger.error({ event: 'phase2_triage_not_found', ticket_id: ticketId });
+    await recordPermanentSkip(ticketId, receiveCount, 'triage row not found for ticket');
     if (message.ReceiptHandle) await deleteMessage(message.ReceiptHandle);
     return;
   }
@@ -93,6 +126,7 @@ export async function processMessage(message: Message): Promise<void> {
       ticket_id: ticketId,
       error: triageParsed.error.message,
     });
+    await recordPermanentSkip(ticketId, receiveCount, 'triage output failed schema validation');
     if (message.ReceiptHandle) await deleteMessage(message.ReceiptHandle);
     return;
   }
@@ -102,11 +136,16 @@ export async function processMessage(message: Message): Promise<void> {
     ticket_id: ticketId,
     phase: 'resolution',
     status: 'running',
-    attempt_count: 1,
+    attempt_count: receiveCount,
     started_at: new Date(),
   });
 
-  logger.info({ event: 'phase_started', phase: 'resolution', ticket_id: ticketId });
+  logger.info({
+    event: 'phase_started',
+    phase: 'resolution',
+    ticket_id: ticketId,
+    attempt: receiveCount,
+  });
 
   try {
     const startedAt = Date.now();
@@ -136,6 +175,7 @@ export async function processMessage(message: Message): Promise<void> {
   } catch (err) {
     await updatePhase(phase.id, {
       status: 'failed',
+      error_type: 'ai_failure',
       error_message: err instanceof Error ? err.message : String(err),
       completed_at: new Date(),
     });
@@ -143,8 +183,13 @@ export async function processMessage(message: Message): Promise<void> {
       event: 'phase_failed',
       phase: 'resolution',
       ticket_id: ticketId,
+      attempt: receiveCount,
       error: err instanceof Error ? err.message : String(err),
     });
+    if (isLastAttempt) {
+      await updateTicketStatus(ticketId, 'failed');
+      logger.error({ event: 'ticket_failed_permanently', ticket_id: ticketId, phase: 'resolution' });
+    }
     throw err;
   }
 }

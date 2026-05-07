@@ -7,6 +7,8 @@ import { sendToPhase2Queue } from '../services/queueService.ts';
 import { triageTicket } from '../services/aiService.ts';
 import { logger } from '../utils/logger.ts';
 
+const MAX_RECEIVES = 3;
+
 let running = true;
 
 function sleep(ms: number): Promise<void> {
@@ -19,6 +21,7 @@ async function receiveOne(): Promise<Message | null> {
       QueueUrl: PHASE1_QUEUE_URL,
       MaxNumberOfMessages: 1,
       WaitTimeSeconds: 20,
+      MessageSystemAttributeNames: ['ApproximateReceiveCount'],
     }),
   );
   return result.Messages?.[0] ?? null;
@@ -52,6 +55,12 @@ function parseTicketId(body: string | undefined): string | null {
   }
 }
 
+function readReceiveCount(message: Message): number {
+  const raw = message.Attributes?.ApproximateReceiveCount;
+  const n = raw ? Number(raw) : 1;
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
 export async function processMessage(message: Message): Promise<void> {
   const ticketId = parseTicketId(message.Body);
   if (!ticketId) {
@@ -59,6 +68,9 @@ export async function processMessage(message: Message): Promise<void> {
     if (message.ReceiptHandle) await deleteMessage(message.ReceiptHandle);
     return;
   }
+
+  const receiveCount = readReceiveCount(message);
+  const isLastAttempt = receiveCount >= MAX_RECEIVES;
 
   const ticket = await findTicketById(ticketId);
   if (!ticket) {
@@ -74,11 +86,16 @@ export async function processMessage(message: Message): Promise<void> {
     ticket_id: ticketId,
     phase: 'triage',
     status: 'running',
-    attempt_count: 1,
+    attempt_count: receiveCount,
     started_at: new Date(),
   });
 
-  logger.info({ event: 'phase_started', phase: 'triage', ticket_id: ticketId });
+  logger.info({
+    event: 'phase_started',
+    phase: 'triage',
+    ticket_id: ticketId,
+    attempt: receiveCount,
+  });
 
   try {
     const startedAt = Date.now();
@@ -104,6 +121,7 @@ export async function processMessage(message: Message): Promise<void> {
   } catch (err) {
     await updatePhase(phase.id, {
       status: 'failed',
+      error_type: 'ai_failure',
       error_message: err instanceof Error ? err.message : String(err),
       completed_at: new Date(),
     });
@@ -111,9 +129,13 @@ export async function processMessage(message: Message): Promise<void> {
       event: 'phase_failed',
       phase: 'triage',
       ticket_id: ticketId,
+      attempt: receiveCount,
       error: err instanceof Error ? err.message : String(err),
     });
-    // Don't delete the SQS message — let visibility timeout redeliver.
+    if (isLastAttempt) {
+      await updateTicketStatus(ticketId, 'failed');
+      logger.error({ event: 'ticket_failed_permanently', ticket_id: ticketId, phase: 'triage' });
+    }
     throw err;
   }
 }
